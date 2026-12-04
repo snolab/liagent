@@ -31,3 +31,20 @@ jobs:
           if grep -E " (src|test|examples|demo|scripts)/|\.map$" /tmp/pack.txt; then
             echo "sources or source maps would be published" >&2; exit 1
           fi
+
+  rust-cli:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test
+      - name: Build release
+        run: cargo build --release
