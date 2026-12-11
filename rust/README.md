@@ -29,34 +29,45 @@ symlink — it would shadow coreutils.)
 ## `tail` — read a channel
 
 ```bash
-lichat tail [-f] [-n N] [--json] [--from owner|friend|all] [--ack NAME] [CHANNEL]
+lichat tail [-f] [-n N] [--unacked] [--json] [--from owner|friend|all] [--ack NAME] [CHANNEL]
 ```
 
 A channel is a directory holding `chat.jsonl`. `CHANNEL` defaults to (and `.` means) the usual dir: `--dir`, else
 `LIAGENT_DIR`, else `.liagent`.
 
-- Prints the last `N` (default 10) chat messages and exits; with `-f` it then follows new ones until
-  SIGINT/SIGTERM/SIGHUP or until the reader of its stdout goes away (a closed pipe exits 0, never a panic).
+- Prints a backlog — the last `N` (default 10) chat messages — and exits; with `-f` it then follows new ones until
+  SIGINT/SIGTERM/SIGHUP or until the reader of its stdout goes away (a closed pipe exits 0, never a panic). If the
+  log is truncated or replaced while following, the new file is treated like the start (backlog rules again), not
+  replayed into the pipe.
+- `--unacked`: the backlog is only the messages that have no delivery record — with `--ack NAME`, no delivery record
+  `to` NAME (another consumer's ack doesn't count); without it, none at all. All of them by default; `-n N` caps it
+  to the newest N. New messages in `-f` mode are always printed.
 - `--from`: whose messages — `owner` (default: what the user typed in the box), `friend`, or `all` (any line with a
   `from`, agent replies included; delivery/goto/reload records never show). Careful piping `--from all` into an
   agent: it would be fed its own replies.
 - Default output, one line per message, flushed after every line:
-  `[<id>] (<page>) 〔ctx: …〕 〔voice: …〕 <text>` — page is the first word of the label, newlines in the text become
-  ` ⏎ `, the ctx/voice chips appear only when present.
+  `[<id>] (<page>) 〔ctx: …〕 〔voice: …〕 <text>` — page is the first word of the label, every line break (`\n`,
+  `\r`, U+2028, U+2029, …) in the id/ctx/voice/text becomes ` ⏎ `, so one record is always exactly one line; the
+  ctx/voice chips appear only when present.
 - `--json`: the original JSONL line, passed through unchanged (key order and all), one per line.
 - `--ack NAME`: after printing a message, append `{"kind":"delivery","id":…,"ok":true,"to":NAME,"at":…}` to
-  `chat.jsonl`, so the chat box shows it as handled and `watch` won't deliver it again. Messages that already have a
-  delivery record are printed but not acked twice. Off by default — `tail` is a pure reader.
+  `chat.jsonl`, so the chat box shows it as handled and `watch` won't deliver it again. A message already acked by
+  NAME is not acked twice. Off by default — `tail` is a pure reader.
 
-Feed the chat into a running agent (with agent-yes ≥ the next release, which adds `ay send .` and `--reply`; `--lines`
-is already there):
+Feed the chat into a running agent — restart-safe (with agent-yes ≥ the next release, which adds `ay send .` and
+`--reply`; `--lines` is already there):
 
 ```bash
-lichat tail -f -n 0 . | ay send . --lines --reply="lichat say" -
+lichat tail -f --unacked --ack pipe . | ay send . --lines --reply="lichat say" -
 ```
 
-`-n 0` skips the backlog, so restarting the pipe doesn't resend old messages. The TypeScript hub CLI
-(`liagent listen`) is the network-transport counterpart of `tail -f`.
+Messages typed while the pipe was down are picked up on restart (they have no `pipe` ack yet), and messages already
+fed are not fed again. The trade-off: the ack is written as soon as the line is written to stdout — i.e. once it is
+in the pipe buffer, not once `ay send` has delivered it — so this is *at most once*: a message in flight when
+`ay send` dies (or that `ay send` fails to deliver) is acked but lost. Without `--unacked`, `-n 0` skips the backlog
+entirely (messages typed while down are lost) and `-n N` re-feeds already-handled ones.
+
+The TypeScript hub CLI (`liagent listen`) is the network-transport counterpart of `tail -f`.
 
 ## How the log is followed
 

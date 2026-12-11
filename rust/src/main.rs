@@ -107,6 +107,8 @@ struct LogTail {
     path: PathBuf,
     offset: u64,
     id: (u64, u64),
+    /// set by a read that found the log truncated or replaced (and so started again at 0)
+    restarted: bool,
 }
 
 impl LogTail {
@@ -115,13 +117,23 @@ impl LogTail {
         let (offset, id) = fs::metadata(&path)
             .map(|m| (m.len(), file_id(&m)))
             .unwrap_or((0, (0, 0)));
-        Self { path, offset, id }
+        Self {
+            path,
+            offset,
+            id,
+            restarted: false,
+        }
     }
 
     /// Start at 0: every complete line already in the log, then whatever follows.
     fn from_start(path: PathBuf) -> Self {
         let id = fs::metadata(&path).map(|m| file_id(&m)).unwrap_or((0, 0));
-        Self { path, offset: 0, id }
+        Self {
+            path,
+            offset: 0,
+            id,
+            restarted: false,
+        }
     }
 
     fn read_new(&mut self) -> Vec<Value> {
@@ -131,12 +143,15 @@ impl LogTail {
     /// Like `read_new`, but keeps each line's original text (lossily decoded, trailing `\r` trimmed) next to the
     /// parsed value, so a consumer can pass lines through untouched (key order, number formatting).
     fn read_new_raw(&mut self) -> Vec<(String, Value)> {
+        self.restarted = false;
         let Ok(meta) = fs::metadata(&self.path) else {
             return Vec::new();
         };
         let (size, id) = (meta.len(), file_id(&meta));
         if id != self.id || size < self.offset {
-            self.offset = 0; // replaced or truncated
+            // replaced or truncated (a log that did not exist before is simply new, not a restart)
+            self.restarted = self.id != (0, 0) || self.offset > 0;
+            self.offset = 0;
             self.id = id;
         }
         if size == self.offset {
@@ -917,7 +932,7 @@ fn cmd_relay(dir: &Path, args: &[String]) -> i32 {
 }
 
 const TAIL_USAGE: &str =
-    "usage: lichat tail [-f] [-n N] [--json] [--from owner|friend|all] [--ack NAME] [CHANNEL]";
+    "usage: lichat tail [-f] [-n N] [--unacked] [--json] [--from owner|friend|all] [--ack NAME] [CHANNEL]";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum FromFilter {
@@ -929,7 +944,10 @@ enum FromFilter {
 #[derive(Debug)]
 struct TailOpts {
     follow: bool,
-    n: usize,
+    /// backlog size; None = 10, or unbounded with `unacked`
+    n: Option<usize>,
+    /// backlog = only messages without a delivery record (to NAME, with `--ack NAME`)
+    unacked: bool,
     json: bool,
     from: FromFilter,
     ack: Option<String>,
@@ -942,7 +960,8 @@ struct TailOpts {
 fn parse_tail_args(args: &[String]) -> Result<TailOpts, String> {
     let mut o = TailOpts {
         follow: false,
-        n: 10,
+        n: None,
+        unacked: false,
         json: false,
         from: FromFilter::Owner,
         ack: None,
@@ -966,9 +985,10 @@ fn parse_tail_args(args: &[String]) -> Result<TailOpts, String> {
         match a {
             "-f" | "--follow" => o.follow = true,
             "--json" => o.json = true,
+            "--unacked" => o.unacked = true,
             _ if a == "-n" || a.starts_with("-n") || a.starts_with("--lines") => {
                 let v = value(if a.starts_with("--lines") { "--lines" } else { "-n" })?;
-                o.n = v.parse().map_err(|_| format!("-n wants a number, got {v:?}"))?;
+                o.n = Some(v.parse().map_err(|_| format!("-n wants a number, got {v:?}"))?);
             }
             _ if a == "--from" || a.starts_with("--from=") => {
                 o.from = match value("--from")?.as_str() {
@@ -1009,9 +1029,16 @@ fn tail_matches(l: &Value, from: FromFilter) -> bool {
     )
 }
 
-/// `[<id>] (<page>) 〔ctx: …〕 〔voice: …〕 <text>` on one line (newlines in the text become ` ⏎ `).
+/// One record = one output line: every line break a reader might honour (`\r\n`, `\n`, a lone `\r`, VT, FF, NEL,
+/// U+2028, U+2029) becomes ` ⏎ `.
+fn one_line(s: &str) -> String {
+    s.replace("\r\n", " ⏎ ")
+        .replace(['\n', '\r', '\u{0b}', '\u{0c}', '\u{85}', '\u{2028}', '\u{2029}'], " ⏎ ")
+}
+
+/// `[<id>] (<page>) 〔ctx: …〕 〔voice: …〕 <text>` on one line (line breaks anywhere become ` ⏎ `).
 fn format_tail_line(l: &Value) -> String {
-    let id = l.get("id").and_then(Value::as_str).unwrap_or("?");
+    let id = one_line(l.get("id").and_then(Value::as_str).unwrap_or("?"));
     let page = l
         .get("label")
         .and_then(Value::as_str)
@@ -1023,20 +1050,15 @@ fn format_tail_line(l: &Value) -> String {
         .get("ctx")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(|s| format!(" 〔ctx: {}〕", s.replace(['\r', '\n'], " ")))
+        .map(|s| format!(" 〔ctx: {}〕", one_line(s)))
         .unwrap_or_default();
     let voice = l
         .get("voice")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(|s| format!(" 〔voice: {s}〕"))
+        .map(|s| format!(" 〔voice: {}〕", one_line(s)))
         .unwrap_or_default();
-    let text = l
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .replace("\r\n", " ⏎ ")
-        .replace('\n', " ⏎ ");
+    let text = one_line(l.get("text").and_then(Value::as_str).unwrap_or(""));
     format!("[{id}] ({page}){ctx}{voice} {text}")
 }
 
@@ -1052,9 +1074,46 @@ fn stdout_reader_gone() -> bool {
     n > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0
 }
 
-/// Print the last N matching messages (and with `follow`, every new one) to `out`. Every write is fallible: a
-/// closed pipe (EPIPE) ends the command with 0, any other write error with 1 — never a panic.
-fn run_tail(dir: &Path, o: &TailOpts, out: &mut dyn Write) -> i32 {
+/// Is `l` a delivery record that counts as "handled" for this tail? With `--ack NAME` only deliveries to NAME
+/// count (another consumer's ack doesn't mean *we* saw it); otherwise any delivery record does.
+fn counts_as_ack(l: &Value, ack: Option<&str>) -> bool {
+    l.get("kind").and_then(Value::as_str) == Some("delivery")
+        && match ack {
+            Some(name) => l.get("to").and_then(Value::as_str) == Some(name),
+            None => true,
+        }
+}
+
+/// The messages of a whole log read (the start, or a log that was truncated/replaced) that `tail` prints: matching
+/// messages, only the not-yet-acked ones with `--unacked`, the last `-n` of them (default 10; unbounded with
+/// `--unacked` unless `-n` is given). Delivery records seen are added to `acked`.
+fn select_backlog(batch: Vec<(String, Value)>, o: &TailOpts, acked: &mut HashSet<String>) -> Vec<(String, Value)> {
+    let mut msgs: Vec<(String, Value)> = Vec::new();
+    for (raw, l) in batch {
+        if l.get("kind").and_then(Value::as_str) == Some("delivery") {
+            if counts_as_ack(&l, o.ack.as_deref()) {
+                if let Some(id) = l.get("id").and_then(Value::as_str) {
+                    acked.insert(id.to_string());
+                }
+            }
+            continue;
+        }
+        if tail_matches(&l, o.from) {
+            msgs.push((raw, l));
+        }
+    }
+    if o.unacked {
+        msgs.retain(|(_, l)| !acked.contains(l.get("id").and_then(Value::as_str).unwrap_or("")));
+    }
+    let n = o.n.unwrap_or(if o.unacked { usize::MAX } else { 10 });
+    let skip = msgs.len().saturating_sub(n);
+    msgs.split_off(skip)
+}
+
+/// Print the backlog (see `select_backlog`) and, with `follow`, every new message to `out` until `stop` is set.
+/// Every write is fallible: a closed pipe (EPIPE) ends the command with 0, any other write error with 1 — never a
+/// panic. A log truncated or replaced while following is treated like the start (backlog rules), not replayed.
+fn run_tail(dir: &Path, o: &TailOpts, out: &mut dyn Write, stop: &AtomicBool) -> i32 {
     let lp = log_path(dir);
     // watch before the backlog read, so nothing appended in between waits for the fallback poll
     let watcher = if o.follow {
@@ -1062,8 +1121,9 @@ fn run_tail(dir: &Path, o: &TailOpts, out: &mut dyn Write) -> i32 {
     } else {
         None
     };
-    let mut delivered: HashSet<String> = HashSet::new();
-    let mut emit = |raw: &str, l: &Value, delivered: &mut HashSet<String>| -> io::Result<()> {
+    // ids that have a delivery record that counts (see counts_as_ack), including the acks we write
+    let mut acked: HashSet<String> = HashSet::new();
+    let mut emit = |raw: &str, l: &Value, acked: &mut HashSet<String>| -> io::Result<()> {
         if o.json {
             writeln!(out, "{}", raw.trim())?;
         } else {
@@ -1072,7 +1132,7 @@ fn run_tail(dir: &Path, o: &TailOpts, out: &mut dyn Write) -> i32 {
         out.flush()?;
         if let Some(name) = &o.ack {
             let id = l.get("id").and_then(Value::as_str).unwrap_or("");
-            if delivered.insert(id.to_string()) {
+            if acked.insert(id.to_string()) {
                 let rec = json!({"kind": "delivery", "id": id, "ok": true, "to": name, "at": now_ms()});
                 if let Err(e) = append_json(&lp, &rec) {
                     eprintln!("tail: failed to write ack for {id}: {e}");
@@ -1089,27 +1149,10 @@ fn run_tail(dir: &Path, o: &TailOpts, out: &mut dyn Write) -> i32 {
             1
         }
     };
-    let note_delivery = |l: &Value, delivered: &mut HashSet<String>| -> bool {
-        if l.get("kind").and_then(Value::as_str) != Some("delivery") {
-            return false;
-        }
-        if let Some(id) = l.get("id").and_then(Value::as_str) {
-            delivered.insert(id.to_string());
-        }
-        true
-    };
 
     let mut tail = LogTail::from_start(lp.clone());
-    let mut backlog: Vec<(String, Value)> = Vec::new();
-    for (raw, l) in tail.read_new_raw() {
-        if note_delivery(&l, &mut delivered) || !tail_matches(&l, o.from) {
-            continue;
-        }
-        backlog.push((raw, l));
-    }
-    let skip = backlog.len().saturating_sub(o.n);
-    for (raw, l) in &backlog[skip..] {
-        if let Err(e) = emit(raw, l, &mut delivered) {
+    for (raw, l) in select_backlog(tail.read_new_raw(), o, &mut acked) {
+        if let Err(e) = emit(&raw, &l, &mut acked) {
             return fail(e);
         }
     }
@@ -1117,16 +1160,29 @@ fn run_tail(dir: &Path, o: &TailOpts, out: &mut dyn Write) -> i32 {
         return 0;
     };
 
-    while !STOP.load(Ordering::SeqCst) {
+    while !stop.load(Ordering::SeqCst) {
         watcher.wait(FALLBACK_POLL_MS);
-        if STOP.load(Ordering::SeqCst) || (o.watch_stdout && stdout_reader_gone()) {
+        if stop.load(Ordering::SeqCst) || (o.watch_stdout && stdout_reader_gone()) {
             break;
         }
-        for (raw, l) in tail.read_new_raw() {
-            if note_delivery(&l, &mut delivered) || !tail_matches(&l, o.from) {
-                continue;
+        let batch = tail.read_new_raw();
+        let batch = if tail.restarted {
+            select_backlog(batch, o, &mut acked)
+        } else {
+            let mut msgs = Vec::new();
+            for (raw, l) in batch {
+                if counts_as_ack(&l, o.ack.as_deref()) {
+                    if let Some(id) = l.get("id").and_then(Value::as_str) {
+                        acked.insert(id.to_string());
+                    }
+                } else if tail_matches(&l, o.from) {
+                    msgs.push((raw, l));
+                }
             }
-            if let Err(e) = emit(&raw, &l, &mut delivered) {
+            msgs
+        };
+        for (raw, l) in batch {
+            if let Err(e) = emit(&raw, &l, &mut acked) {
                 return fail(e);
             }
         }
@@ -1152,7 +1208,7 @@ fn cmd_tail(dir: &Path, args: &[String]) -> i32 {
     }
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    run_tail(&dir, &o, &mut out)
+    run_tail(&dir, &o, &mut out, &STOP)
 }
 
 fn print_usage(prog: &str) {
@@ -1404,7 +1460,7 @@ mod tests {
     fn tail_out(dir: &Path, args: &[&str]) -> (i32, String) {
         let o = parse_tail_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
         let mut out: Vec<u8> = Vec::new();
-        let code = run_tail(dir, &o, &mut out);
+        let code = run_tail(dir, &o, &mut out, &AtomicBool::new(false));
         (code, String::from_utf8(out).unwrap())
     }
 
@@ -1420,7 +1476,7 @@ mod tests {
         assert_eq!(
             out,
             "[o1] (/app/) first\n\
-             [o2] (/b/) 〔ctx: row 2〕 〔voice: v/1.wav〕 bad \u{fffd} byte\n\
+             [o2] (/b/) 〔ctx: row ⏎ 2〕 〔voice: v/1.wav〕 bad \u{fffd} byte\n\
              [o3] (/d/) multi ⏎ line\n"
         );
         assert_eq!(tail_out(&tmp, &["-n", "1"]).1, "[o3] (/d/) multi ⏎ line\n");
@@ -1503,7 +1559,7 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         mixed_log(&tmp);
         let o = parse_tail_args(&[]).unwrap();
-        assert_eq!(run_tail(&tmp, &o, &mut Broken), 0);
+        assert_eq!(run_tail(&tmp, &o, &mut Broken, &AtomicBool::new(false)), 0);
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1516,7 +1572,135 @@ mod tests {
         assert!(p(&["a", "b"]).is_err());
         assert!(p(&["--nope"]).is_err());
         let o = p(&["-f", "chan/dir", "-n", "3", "--json"]).unwrap();
-        assert!(o.follow && o.json && o.n == 3);
+        assert!(o.follow && o.json && o.n == Some(3) && !o.unacked);
+        assert!(p(&["--unacked"]).unwrap().unacked);
         assert_eq!(o.channel.as_deref(), Some("chan/dir"));
+    }
+
+    /// owner a (acked by "bot"), owner b (acked by "other"), owner c (no delivery)
+    fn ack_log(tmp: &Path) {
+        let lines = [
+            json!({"id": "a", "from": "owner", "label": "/p/", "text": "A", "at": 1}),
+            json!({"id": "b", "from": "owner", "label": "/p/", "text": "B", "at": 2}),
+            json!({"id": "c", "from": "owner", "label": "/p/", "text": "C", "at": 3}),
+            json!({"kind": "delivery", "id": "a", "ok": true, "to": "bot", "at": 4}),
+            json!({"kind": "delivery", "id": "b", "ok": true, "to": "other", "at": 5}),
+        ];
+        for l in &lines {
+            append_json(&log_path(tmp), l).unwrap();
+        }
+    }
+
+    #[test]
+    fn tail_unacked_skips_handled_messages() {
+        let tmp = env::temp_dir().join(format!("liagent-rs-unacked-{}", new_id()));
+        fs::create_dir_all(&tmp).unwrap();
+        ack_log(&tmp);
+        // (a) no --ack: any delivery record counts → only c
+        assert_eq!(tail_out(&tmp, &["--unacked"]).1, "[c] (/p/) C\n");
+        // (b) --ack bot: b's delivery to "other" doesn't count → b and c, and both get acked
+        assert_eq!(tail_out(&tmp, &["--unacked", "--ack", "bot"]).1, "[b] (/p/) B\n[c] (/p/) C\n");
+        // restart-safe: the next run has nothing left
+        assert_eq!(tail_out(&tmp, &["--unacked", "--ack", "bot"]).1, "");
+        // -n is an upper bound on the unacked backlog (the newest N)
+        assert_eq!(tail_out(&tmp, &["--unacked", "--ack", "x", "-n", "1"]).1, "[c] (/p/) C\n");
+        // more than 10 unacked → all of them without -n
+        for i in 0..12 {
+            append_json(&log_path(&tmp), &json!({"id": format!("m{i}"), "from": "owner", "text": "m"})).unwrap();
+        }
+        assert_eq!(tail_out(&tmp, &["--unacked", "--ack", "bot"]).1.lines().count(), 12);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tail_text_mode_never_splits_a_record() {
+        let l = json!({
+            "id": "i\rd",
+            "from": "owner",
+            "label": "/p/",
+            "text": "a\rb\r\nc\u{2028}d\u{2029}e\u{85}f",
+            "ctx": "x\ry",
+            "voice": "v\n.wav"
+        });
+        let s = format_tail_line(&l);
+        assert_eq!(s, "[i ⏎ d] (/p/) 〔ctx: x ⏎ y〕 〔voice: v ⏎ .wav〕 a ⏎ b ⏎ c ⏎ d ⏎ e ⏎ f");
+        assert_eq!(s.lines().count(), 1);
+    }
+
+    /// A Write that a test thread can read while `run_tail` (on another thread) is still writing.
+    #[derive(Clone, Default)]
+    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for SharedBuf {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl SharedBuf {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+        fn wait_for(&self, want: &str) -> String {
+            for _ in 0..200 {
+                if self.text() == want {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            self.text()
+        }
+    }
+
+    #[test]
+    fn tail_follow_prints_new_and_restarts_like_the_start() {
+        let tmp = env::temp_dir().join(format!("liagent-rs-follow-{}", new_id()));
+        fs::create_dir_all(&tmp).unwrap();
+        ack_log(&tmp);
+        let lp = log_path(&tmp);
+        let o = parse_tail_args(&["-f".into(), "--unacked".into(), "--ack".into(), "bot".into()]).unwrap();
+        let buf = SharedBuf::default();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            let mut w = buf.clone();
+            let (tmp, o, stop) = (&tmp, &o, &stop);
+            let h = sc.spawn(move || run_tail(tmp, o, &mut w, stop));
+            assert_eq!(buf.wait_for("[b] (/p/) B\n[c] (/p/) C\n"), "[b] (/p/) B\n[c] (/p/) C\n");
+
+            // (c) a new message while following is printed (and acked)
+            append_json(&lp, &json!({"id": "d", "from": "owner", "label": "/p/", "text": "D"})).unwrap();
+            let want = "[b] (/p/) B\n[c] (/p/) C\n[d] (/p/) D\n";
+            assert_eq!(buf.wait_for(want), want);
+
+            // the log is replaced by one holding an already-acked message, an unacked one and an agent reply:
+            // not replayed wholesale — backlog rules apply (only the unacked owner message)
+            let other = tmp.join("chat.new");
+            let mut b = String::new();
+            for l in [
+                json!({"id": "e", "from": "owner", "label": "/p/", "text": "E"}),
+                json!({"kind": "delivery", "id": "e", "ok": true, "to": "bot"}),
+                json!({"id": "f", "from": "owner", "label": "/p/", "text": "F"}),
+                json!({"id": "g", "from": "agent", "label": "agent", "text": "G"}),
+            ] {
+                b.push_str(&format!("{l}\n"));
+            }
+            fs::write(&other, b).unwrap();
+            fs::rename(&other, &lp).unwrap();
+            let want = format!("{want}[f] (/p/) F\n");
+            assert_eq!(buf.wait_for(&want), want);
+
+            stop.store(true, Ordering::SeqCst);
+            append_json(&tmp.join("wake.jsonl"), &json!({})).unwrap(); // wake the watcher
+            assert_eq!(h.join().unwrap(), 0);
+        });
+        let acks: Vec<String> = read_log(&tmp)
+            .iter()
+            .filter(|l| l["to"] == "bot")
+            .map(|l| l["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(acks, ["e", "f"]);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
