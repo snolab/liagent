@@ -118,7 +118,19 @@ impl LogTail {
         Self { path, offset, id }
     }
 
+    /// Start at 0: every complete line already in the log, then whatever follows.
+    fn from_start(path: PathBuf) -> Self {
+        let id = fs::metadata(&path).map(|m| file_id(&m)).unwrap_or((0, 0));
+        Self { path, offset: 0, id }
+    }
+
     fn read_new(&mut self) -> Vec<Value> {
+        self.read_new_raw().into_iter().map(|(_, v)| v).collect()
+    }
+
+    /// Like `read_new`, but keeps each line's original text (lossily decoded, trailing `\r` trimmed) next to the
+    /// parsed value, so a consumer can pass lines through untouched (key order, number formatting).
+    fn read_new_raw(&mut self) -> Vec<(String, Value)> {
         let Ok(meta) = fs::metadata(&self.path) else {
             return Vec::new();
         };
@@ -144,7 +156,11 @@ impl LogTail {
             return Vec::new(); // only a partial line so far
         };
         self.offset += (nl + 1) as u64;
-        parse_jsonl(&String::from_utf8_lossy(&buf[..=nl]))
+        String::from_utf8_lossy(&buf[..=nl])
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok().map(|v| (l.to_string(), v)))
+            .collect()
     }
 }
 
@@ -900,12 +916,253 @@ fn cmd_relay(dir: &Path, args: &[String]) -> i32 {
     0
 }
 
-fn print_usage() {
+const TAIL_USAGE: &str =
+    "usage: lichat tail [-f] [-n N] [--json] [--from owner|friend|all] [--ack NAME] [CHANNEL]";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FromFilter {
+    Owner,
+    Friend,
+    All,
+}
+
+#[derive(Debug)]
+struct TailOpts {
+    follow: bool,
+    n: usize,
+    json: bool,
+    from: FromFilter,
+    ack: Option<String>,
+    /// a channel directory; `.` (or none) = the default dir
+    channel: Option<String>,
+    /// in follow mode, also exit when the reader of the real stdout is gone (off in tests)
+    watch_stdout: bool,
+}
+
+fn parse_tail_args(args: &[String]) -> Result<TailOpts, String> {
+    let mut o = TailOpts {
+        follow: false,
+        n: 10,
+        json: false,
+        from: FromFilter::Owner,
+        ack: None,
+        channel: None,
+        watch_stdout: false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        // `--opt=value` or `--opt value` (and `-nN` / `-n N`)
+        let mut value = |name: &str| -> Result<String, String> {
+            if let Some(v) = a.strip_prefix(&format!("{name}=")) {
+                return Ok(v.to_string());
+            }
+            if name == "-n" && a.len() > 2 && a.starts_with("-n") {
+                return Ok(a[2..].to_string());
+            }
+            i += 1;
+            args.get(i).cloned().ok_or_else(|| format!("{name} needs a value"))
+        };
+        match a {
+            "-f" | "--follow" => o.follow = true,
+            "--json" => o.json = true,
+            _ if a == "-n" || a.starts_with("-n") || a.starts_with("--lines") => {
+                let v = value(if a.starts_with("--lines") { "--lines" } else { "-n" })?;
+                o.n = v.parse().map_err(|_| format!("-n wants a number, got {v:?}"))?;
+            }
+            _ if a == "--from" || a.starts_with("--from=") => {
+                o.from = match value("--from")?.as_str() {
+                    "owner" => FromFilter::Owner,
+                    "friend" => FromFilter::Friend,
+                    "all" => FromFilter::All,
+                    v => return Err(format!("--from wants owner|friend|all, got {v:?}")),
+                };
+            }
+            _ if a == "--ack" || a.starts_with("--ack=") => {
+                let v = value("--ack")?.trim().to_string();
+                if v.is_empty() {
+                    return Err("--ack needs a name".into());
+                }
+                o.ack = Some(v);
+            }
+            _ if a.starts_with('-') && a != "-" => return Err(format!("unknown option {a}")),
+            _ => {
+                if o.channel.is_some() {
+                    return Err(format!("only one CHANNEL, got another: {a}"));
+                }
+                o.channel = Some(a.to_string());
+            }
+        }
+        i += 1;
+    }
+    Ok(o)
+}
+
+/// A chat message (has `from` and `id`, so never a delivery/goto/reload line) from the wanted sender.
+fn tail_matches(l: &Value, from: FromFilter) -> bool {
+    if l.get("id").and_then(Value::as_str).is_none() {
+        return false;
+    }
+    matches!(
+        (l.get("from").and_then(Value::as_str), from),
+        (Some("owner"), FromFilter::Owner) | (Some("friend"), FromFilter::Friend) | (Some(_), FromFilter::All)
+    )
+}
+
+/// `[<id>] (<page>) 〔ctx: …〕 〔voice: …〕 <text>` on one line (newlines in the text become ` ⏎ `).
+fn format_tail_line(l: &Value) -> String {
+    let id = l.get("id").and_then(Value::as_str).unwrap_or("?");
+    let page = l
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .split_whitespace()
+        .next()
+        .unwrap_or("?");
+    let ctx = l
+        .get("ctx")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" 〔ctx: {}〕", s.replace(['\r', '\n'], " ")))
+        .unwrap_or_default();
+    let voice = l
+        .get("voice")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" 〔voice: {s}〕"))
+        .unwrap_or_default();
+    let text = l
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .replace("\r\n", " ⏎ ")
+        .replace('\n', " ⏎ ");
+    format!("[{id}] ({page}){ctx}{voice} {text}")
+}
+
+/// True when the reader of fd 1 has gone away (pipe closed / terminal hung up), so an idle `tail -f` can exit
+/// without waiting for the next message to hit EPIPE.
+fn stdout_reader_gone() -> bool {
+    let mut pfd = libc::pollfd {
+        fd: 1,
+        events: 0,
+        revents: 0,
+    };
+    let n = unsafe { libc::poll(&mut pfd, 1, 0) };
+    n > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0
+}
+
+/// Print the last N matching messages (and with `follow`, every new one) to `out`. Every write is fallible: a
+/// closed pipe (EPIPE) ends the command with 0, any other write error with 1 — never a panic.
+fn run_tail(dir: &Path, o: &TailOpts, out: &mut dyn Write) -> i32 {
+    let lp = log_path(dir);
+    // watch before the backlog read, so nothing appended in between waits for the fallback poll
+    let watcher = if o.follow {
+        Some(DirWatcher::new(dir))
+    } else {
+        None
+    };
+    let mut delivered: HashSet<String> = HashSet::new();
+    let mut emit = |raw: &str, l: &Value, delivered: &mut HashSet<String>| -> io::Result<()> {
+        if o.json {
+            writeln!(out, "{}", raw.trim())?;
+        } else {
+            writeln!(out, "{}", format_tail_line(l))?;
+        }
+        out.flush()?;
+        if let Some(name) = &o.ack {
+            let id = l.get("id").and_then(Value::as_str).unwrap_or("");
+            if delivered.insert(id.to_string()) {
+                let rec = json!({"kind": "delivery", "id": id, "ok": true, "to": name, "at": now_ms()});
+                if let Err(e) = append_json(&lp, &rec) {
+                    eprintln!("tail: failed to write ack for {id}: {e}");
+                }
+            }
+        }
+        Ok(())
+    };
+    let fail = |e: io::Error| -> i32 {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            0
+        } else {
+            eprintln!("tail: {e}");
+            1
+        }
+    };
+    let note_delivery = |l: &Value, delivered: &mut HashSet<String>| -> bool {
+        if l.get("kind").and_then(Value::as_str) != Some("delivery") {
+            return false;
+        }
+        if let Some(id) = l.get("id").and_then(Value::as_str) {
+            delivered.insert(id.to_string());
+        }
+        true
+    };
+
+    let mut tail = LogTail::from_start(lp.clone());
+    let mut backlog: Vec<(String, Value)> = Vec::new();
+    for (raw, l) in tail.read_new_raw() {
+        if note_delivery(&l, &mut delivered) || !tail_matches(&l, o.from) {
+            continue;
+        }
+        backlog.push((raw, l));
+    }
+    let skip = backlog.len().saturating_sub(o.n);
+    for (raw, l) in &backlog[skip..] {
+        if let Err(e) = emit(raw, l, &mut delivered) {
+            return fail(e);
+        }
+    }
+    let Some(watcher) = watcher else {
+        return 0;
+    };
+
+    while !STOP.load(Ordering::SeqCst) {
+        watcher.wait(FALLBACK_POLL_MS);
+        if STOP.load(Ordering::SeqCst) || (o.watch_stdout && stdout_reader_gone()) {
+            break;
+        }
+        for (raw, l) in tail.read_new_raw() {
+            if note_delivery(&l, &mut delivered) || !tail_matches(&l, o.from) {
+                continue;
+            }
+            if let Err(e) = emit(&raw, &l, &mut delivered) {
+                return fail(e);
+            }
+        }
+    }
+    0
+}
+
+fn cmd_tail(dir: &Path, args: &[String]) -> i32 {
+    let mut o = match parse_tail_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("tail: {e}\n{TAIL_USAGE}");
+            return 1;
+        }
+    };
+    let dir = match o.channel.as_deref() {
+        None | Some(".") => dir.to_path_buf(),
+        Some(c) => PathBuf::from(c),
+    };
+    if o.follow {
+        install_signal_handlers();
+        o.watch_stdout = true;
+    }
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    run_tail(&dir, &o, &mut out)
+}
+
+fn print_usage(prog: &str) {
     eprintln!(
-        "liagent-rs — fast native CLI for liagent file-transport\n\n\
+        "{prog} — fast native CLI for liagent file-transport\n\n\
          Usage:\n  \
-           liagent-rs [--dir <path>] <say|goto|reload|link|deliver|monitor|watch|relay> [args...]\n\n\
-         Multi-call symlinks (say, goto, reload, link, deliver, monitor, watch, relay) are also supported.\n\
+           {prog} [--dir <path>] <say|goto|reload|link|deliver|monitor|watch|relay|tail> [args...]\n  \
+           {prog} tail [-f] [-n N] [--json] [--from owner|friend|all] [--ack NAME] [CHANNEL]\n\n\
+         Multi-call symlinks (say, goto, reload, link, deliver, monitor, watch, relay) are also supported;\n\
+         `lichat` is the same binary under a chat-friendly name (`lichat tail -f .`).\n\
          Environment: LIAGENT_DIR (default: .liagent), LIAGENT_TO, LIAGENT_DRY=1,\n\
          LIAGENT_CHAT_LABEL, LIAGENT_REPLY_CMD, LIAGENT_RELAY_NOTE ({{id}} {{name}} {{reply}})"
     );
@@ -917,6 +1174,7 @@ fn main() {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("liagent-rs");
+    let prog = if argv0 == "lichat" { "lichat" } else { "liagent-rs" };
 
     let mut explicit_dir: Option<String> = None;
     let mut idx = 1;
@@ -924,13 +1182,14 @@ fn main() {
         "say" | "goto" | "reload" | "link" | "deliver" | "monitor" | "watch" | "relay" => {
             argv0.to_string()
         }
+        // `liagent-rs <sub>` and `lichat <sub>` (same binary, chat-friendly name)
         _ => {
             if idx + 1 < raw_args.len() && raw_args[idx] == "--dir" {
                 explicit_dir = Some(raw_args[idx + 1].clone());
                 idx += 2;
             }
             if idx >= raw_args.len() {
-                print_usage();
+                print_usage(prog);
                 process::exit(1);
             }
             let c = raw_args[idx].clone();
@@ -950,13 +1209,14 @@ fn main() {
         "monitor" => cmd_monitor(&dir),
         "watch" => cmd_watch(&dir),
         "relay" => cmd_relay(&dir, rest),
+        "tail" => cmd_tail(&dir, rest),
         "-h" | "--help" | "help" => {
-            print_usage();
+            print_usage(prog);
             0
         }
         other => {
             eprintln!("unknown subcommand: {other}");
-            print_usage();
+            print_usage(prog);
             1
         }
     };
@@ -1123,5 +1383,140 @@ mod tests {
         assert_eq!(got.iter().map(|v| v["id"].as_str().unwrap()).collect::<Vec<_>>(), ["e", "f"]);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// owner, agent, delivery, a goto, garbage, an owner line with invalid UTF-8, a friend line, and a complete
+    /// owner object with no trailing `\n` (a write in progress — must not be printed yet).
+    fn mixed_log(tmp: &Path) {
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(b"{\"id\":\"o1\",\"from\":\"owner\",\"label\":\"/app/ Safari 17\",\"text\":\"first\",\"at\":1}\n");
+        b.extend_from_slice(b"{\"id\":\"a1\",\"from\":\"agent\",\"label\":\"agent\",\"text\":\"reply\",\"at\":2}\n");
+        b.extend_from_slice(b"{\"kind\":\"delivery\",\"id\":\"o1\",\"ok\":true,\"to\":\"x\",\"at\":3}\n");
+        b.extend_from_slice(b"{\"kind\":\"goto\",\"path\":\"/a/\",\"at\":4}\n");
+        b.extend_from_slice(b"not json at all \xff\n\n");
+        b.extend_from_slice(b"{\"text\":\"bad \xff byte\",\"id\":\"o2\",\"from\":\"owner\",\"label\":\"/b/\",\"ctx\":\"row\\n2\",\"voice\":\"v/1.wav\",\"at\":5}\n");
+        b.extend_from_slice(b"{\"id\":\"f1\",\"from\":\"friend\",\"label\":\"/c/\",\"text\":\"hey\",\"at\":6}\r\n");
+        b.extend_from_slice(b"{\"id\":\"o3\",\"from\":\"owner\",\"label\":\"/d/\",\"text\":\"multi\\nline\",\"at\":7}\n");
+        b.extend_from_slice(b"{\"id\":\"p\",\"from\":\"owner\",\"label\":\"/e/\",\"text\":\"partial\",\"at\":8}");
+        fs::write(log_path(tmp), b).unwrap();
+    }
+
+    fn tail_out(dir: &Path, args: &[&str]) -> (i32, String) {
+        let o = parse_tail_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let mut out: Vec<u8> = Vec::new();
+        let code = run_tail(dir, &o, &mut out);
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn tail_prints_only_owner_lines() {
+        let tmp = env::temp_dir().join(format!("liagent-rs-tailcmd-{}", new_id()));
+        fs::create_dir_all(&tmp).unwrap();
+        mixed_log(&tmp);
+        let bytes = fs::read(log_path(&tmp)).unwrap();
+
+        let (code, out) = tail_out(&tmp, &[]);
+        assert_eq!(code, 0);
+        assert_eq!(
+            out,
+            "[o1] (/app/) first\n\
+             [o2] (/b/) 〔ctx: row 2〕 〔voice: v/1.wav〕 bad \u{fffd} byte\n\
+             [o3] (/d/) multi ⏎ line\n"
+        );
+        assert_eq!(tail_out(&tmp, &["-n", "1"]).1, "[o3] (/d/) multi ⏎ line\n");
+        assert_eq!(tail_out(&tmp, &["-n0"]).1, "");
+        assert_eq!(tail_out(&tmp, &["--from", "friend"]).1, "[f1] (/c/) hey\n");
+        let all = tail_out(&tmp, &["--from=all"]).1;
+        assert_eq!(all.lines().map(|l| &l[..4]).collect::<Vec<_>>(), ["[o1]", "[a1]", "[o2]", "[f1]", "[o3]"]);
+        // tail is a pure reader by default
+        assert_eq!(fs::read(log_path(&tmp)).unwrap(), bytes);
+
+        // the partial line completes → now it is the newest owner message
+        let mut f = OpenOptions::new().append(true).open(log_path(&tmp)).unwrap();
+        f.write_all(b"\n").unwrap();
+        assert_eq!(tail_out(&tmp, &["-n", "1"]).1, "[p] (/e/) partial\n");
+
+        // missing log → nothing, exit 0
+        let empty = tmp.join("nope");
+        assert_eq!(tail_out(&empty, &[]), (0, String::new()));
+        assert!(!empty.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tail_json_round_trips_original_lines() {
+        let tmp = env::temp_dir().join(format!("liagent-rs-tailjson-{}", new_id()));
+        fs::create_dir_all(&tmp).unwrap();
+        mixed_log(&tmp);
+        let (code, out) = tail_out(&tmp, &["--json", "-n", "2"]);
+        assert_eq!(code, 0);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2);
+        // the original text, key order included (o2 starts with "text")
+        assert!(lines[0].starts_with("{\"text\":\"bad \u{fffd} byte\",\"id\":\"o2\""));
+        assert_eq!(
+            lines[1],
+            "{\"id\":\"o3\",\"from\":\"owner\",\"label\":\"/d/\",\"text\":\"multi\\nline\",\"at\":7}"
+        );
+        let v: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(v, json!({"id":"o3","from":"owner","label":"/d/","text":"multi\nline","at":7}));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tail_ack_appends_delivery_once() {
+        let tmp = env::temp_dir().join(format!("liagent-rs-tailack-{}", new_id()));
+        fs::create_dir_all(&tmp).unwrap();
+        mixed_log(&tmp);
+        // finish the partial line, so the acks land on lines of their own
+        OpenOptions::new().append(true).open(log_path(&tmp)).unwrap().write_all(b"\n").unwrap();
+        // last 3 owner messages: o2, o3, p; plus o1, which already has a delivery and is not printed (-n 3)
+        let (code, out) = tail_out(&tmp, &["--ack", "bot", "-n", "3"]);
+        assert_eq!(code, 0);
+        assert_eq!(out.lines().map(|l| &l[..4]).collect::<Vec<_>>(), ["[o2]", "[o3]", "[p] "]);
+        let acks: Vec<Value> = read_log(&tmp)
+            .into_iter()
+            .filter(|l| l["kind"] == "delivery" && l["to"] == "bot")
+            .collect();
+        assert_eq!(acks.iter().map(|a| a["id"].as_str().unwrap()).collect::<Vec<_>>(), ["o2", "o3", "p"]);
+        assert!(acks.iter().all(|a| a["ok"] == true && a["at"].as_i64().unwrap() > 0));
+        // a second run prints them again (tail is not a queue) but does not ack twice
+        let (_, again) = tail_out(&tmp, &["--ack", "bot", "-n", "3"]);
+        assert_eq!(again, out);
+        assert_eq!(read_log(&tmp).iter().filter(|l| l["to"] == "bot").count(), 3);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tail_closed_pipe_exits_zero() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let tmp = env::temp_dir().join(format!("liagent-rs-tailpipe-{}", new_id()));
+        fs::create_dir_all(&tmp).unwrap();
+        mixed_log(&tmp);
+        let o = parse_tail_args(&[]).unwrap();
+        assert_eq!(run_tail(&tmp, &o, &mut Broken), 0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tail_arg_errors() {
+        let p = |a: &[&str]| parse_tail_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(p(&["--from", "bob"]).is_err());
+        assert!(p(&["-n", "x"]).is_err());
+        assert!(p(&["--ack"]).is_err());
+        assert!(p(&["a", "b"]).is_err());
+        assert!(p(&["--nope"]).is_err());
+        let o = p(&["-f", "chan/dir", "-n", "3", "--json"]).unwrap();
+        assert!(o.follow && o.json && o.n == 3);
+        assert_eq!(o.channel.as_deref(), Some("chan/dir"));
     }
 }

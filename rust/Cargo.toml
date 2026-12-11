@@ -3,7 +3,7 @@ name = "liagent-rs"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Fast native Rust CLI for liagent file-transport (say, goto, reload, link, deliver, monitor, watch, relay)"
+description = "Fast native Rust CLI for liagent file-transport (say, goto, reload, link, deliver, monitor, watch, relay, tail)"
 
 [dependencies]
 libc = "0.2"
